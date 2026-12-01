@@ -22,14 +22,16 @@ def parse_policy(raw):
         limit = spec.get("limit")
         window = spec.get("window")
         cost = spec.get("cost", 1)
-        if not isinstance(limit, int) or isinstance(limit, bool) or limit < 0:
+        if not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0:
             return None
         if not isinstance(window, int) or isinstance(window, bool) or window <= 0:
             return None
-        if not isinstance(cost, int) or isinstance(cost, bool) or cost <= 0:
+        if not isinstance(cost, int) or isinstance(cost, bool) or cost < 0:
             return None
         out[name] = {"limit": limit, "window": window, "cost": cost}
     default = raw.get("default_plan")
+    if not isinstance(default, str) or default not in out:
+        return None
     return {"plans": out, "default_plan": default}
 
 
@@ -39,7 +41,7 @@ def window_bucket(timestamp, window):
         return None
     if not isinstance(window, int) or isinstance(window, bool) or window <= 0:
         return None
-    return (timestamp + window - 1) // window
+    return timestamp // window
 
 
 def _plan_for(policy, plan_name):
@@ -83,12 +85,20 @@ def reserve(ledger, policy, plan_name=None, now=0, idem=None):
     bucket = window_bucket(now, plan["window"])
     if bucket is None:
         return None
+    key = idem if isinstance(idem, str) else None
+    idempotency = ledger.setdefault("idempotency", {})
+    if key is not None and key in idempotency:
+        existing = ledger.setdefault("reservations", {}).get(idempotency[key])
+        if isinstance(existing, dict):
+            return copy.deepcopy(existing)
+        return None
     entry = ledger["windows"].setdefault(bucket, {"used": 0, "reserved": 0})
     available = plan["limit"] - entry["used"] - entry["reserved"]
-    cost = 1
-    if cost >= available:
+    cost = plan["cost"]
+    if cost > available:
         return None
-    ledger["seq"] += 1
+    reservations = ledger.setdefault("reservations", {})
+    ledger["seq"] = ledger.get("seq", 0) + 1
     reservation = {
         "id": "r" + str(ledger["seq"]),
         "plan": name,
@@ -98,7 +108,9 @@ def reserve(ledger, policy, plan_name=None, now=0, idem=None):
         "idem": idem,
     }
     entry["reserved"] += cost
-    ledger["reservations"][reservation["id"]] = reservation
+    reservations[reservation["id"]] = reservation
+    if key is not None:
+        idempotency[key] = reservation["id"]
     return copy.deepcopy(reservation)
 
 
@@ -108,6 +120,8 @@ def commit(ledger, reservation_id):
         return None
     reservation = ledger.get("reservations", {}).get(reservation_id)
     if not isinstance(reservation, dict):
+        return None
+    if reservation.get("state") != "reserved":
         return None
     entry = ledger["windows"].get(reservation["bucket"])
     if not isinstance(entry, dict):
@@ -125,11 +139,12 @@ def refund(ledger, reservation_id):
     reservation = ledger.get("reservations", {}).get(reservation_id)
     if not isinstance(reservation, dict):
         return None
+    if reservation.get("state") != "reserved":
+        return None
     entry = ledger["windows"].get(reservation["bucket"])
     if not isinstance(entry, dict):
         return None
     entry["reserved"] -= reservation["cost"]
-    entry["used"] -= reservation["cost"]
     reservation["state"] = "refunded"
     return copy.deepcopy(reservation)
 
@@ -144,7 +159,7 @@ def usage(ledger, policy, plan_name=None, now=0):
     if bucket is None:
         return None
     entry = ledger.get("windows", {}).get(bucket) or {"used": 0, "reserved": 0}
-    available = plan["limit"] - entry["used"]
+    available = plan["limit"] - entry["used"] - entry["reserved"]
     return {
         "plan": name,
         "bucket": bucket,
@@ -202,6 +217,12 @@ def abort(ledger, reason="abort"):
     """Restore the checkpoint recorded before the last quota stage."""
     if not isinstance(ledger, dict):
         return None
-    ledger["stage"] = "idle"
+    checkpoint = ledger.get("checkpoint")
+    if isinstance(checkpoint, dict) and isinstance(checkpoint.get("stage"), str):
+        ledger["stage"] = checkpoint["stage"]
+        for field in _LEDGER_FIELDS:
+            ledger[field] = copy.deepcopy(checkpoint.get(field))
+    else:
+        ledger["stage"] = "idle"
     ledger["audit"].append("abort:" + str(reason))
     return ledger
